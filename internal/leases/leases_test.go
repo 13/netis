@@ -231,3 +231,23 @@ func TestNorm(t *testing.T) {
 		t.Fatal("NormIP")
 	}
 }
+
+// TestSubnetForPicksMostSpecific: with nested subnets a lease belongs to the
+// narrowest one holding it, as the device form and ApplyPools see it; the
+// outer subnet listed first must not win.
+func TestSubnetForPicksMostSpecific(t *testing.T) {
+	subnets := []store.Subnet{
+		{ID: 1, CIDR: "10.0.0.0/16"},
+		{ID: 2, CIDR: "10.0.5.0/24"},
+		{ID: 3, CIDR: "10.0.5.0/28"},
+	}
+	cases := map[string]int64{"10.0.5.10": 3, "10.0.5.200": 2, "10.0.9.1": 1}
+	for ip, want := range cases {
+		if got, ok := SubnetFor(subnets, ip); !ok || got != want {
+			t.Errorf("SubnetFor(%s) = %d, %v; want %d", ip, got, ok, want)
+		}
+	}
+	if _, ok := SubnetFor(subnets, "192.168.1.1"); ok {
+		t.Error("an address outside every subnet must not match")
+	}
+}

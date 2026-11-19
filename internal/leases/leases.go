@@ -146,22 +146,24 @@ func assign(ctx context.Context, st *store.Store, source string, ifaceID, subnet
 	return st.ClaimDHCPLease(ctx, ifaceID, subnetID, ip)
 }
 
-// SubnetFor returns the ID of the first subnet containing ip.
+// SubnetFor returns the ID of the most specific subnet containing ip, so that
+// with nested subnets a lease lands in the subnet the device form and
+// ApplyPools pick for the same address.
 func SubnetFor(subnets []store.Subnet, ip string) (int64, bool) {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		return 0, false
 	}
+	var id int64
+	bits := -1
 	for _, sn := range subnets {
 		p, err := netip.ParsePrefix(sn.CIDR)
-		if err != nil {
+		if err != nil || !p.Contains(addr) || p.Bits() <= bits {
 			continue
 		}
-		if p.Contains(addr) {
-			return sn.ID, true
-		}
+		id, bits = sn.ID, p.Bits()
 	}
-	return 0, false
+	return id, bits >= 0
 }
 
 // macRe matches a canonical lowercase colon-separated MAC (6 hex pairs).
