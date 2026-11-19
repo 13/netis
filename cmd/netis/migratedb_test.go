@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,6 +97,13 @@ func TestMigrateDB(t *testing.T) {
 		t.Error("reviewed did not survive as a boolean")
 	}
 
+	if recs, err := dst.ListAutofill(ctx, parent.ID); err != nil || len(recs) != 1 {
+		t.Errorf("autofill records = %+v (err %v), want the printer tag's", recs, err)
+	}
+	if hints, err := dst.ListHints(ctx, parent.ID); err != nil || len(hints) != 1 {
+		t.Errorf("hints = %+v (err %v), want the oui vendor hint", hints, err)
+	}
+
 	sts, err := dst.ListIntegrationStatus(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -180,6 +188,16 @@ func seedForMigration(t *testing.T, s *store.Store) {
 	if err := s.RecordAvailability(ctx, ifID, true, "2026-09-07T10:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
+	// What autofill observed and what it wrote: the record is how a later
+	// pass knows a person took a field over, so it must cross too.
+	if err := s.ReplaceHints(ctx, hostID, "oui", []store.Hint{{DeviceID: hostID, Source: "oui",
+		Field: "vendor", Value: "Acme", Confidence: 50, SeenAt: "2026-09-07T10:00:00Z"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ApplyAutofill(ctx, hostID, store.AutofillChanges{
+		Tags: []store.AutofillTag{{Name: "printer", Source: "oui"}}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.UpsertOpenPort(ctx, ifID, 22, "tcp", "ssh",
 		time.Now().UTC().Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
@@ -250,4 +268,37 @@ func containsRune(s string, r rune) bool {
 		}
 	}
 	return false
+}
+
+// TestMigrateDBCopiesEveryTable guards copyOrder against the schema: a table
+// added by a migration but not listed there would be silently left behind by
+// every SQLite-to-Postgres move. schema_migrations is the destination's own.
+func TestMigrateDBCopiesEveryTable(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/schema.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rows, err := st.DB.QueryContext(t.Context(),
+		`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name<>'schema_migrations'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	listed := map[string]bool{}
+	for _, table := range copyOrder {
+		listed[strings.Trim(table, `"`)] = true
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		if !listed[name] {
+			t.Errorf("table %s is not in copyOrder, so migrate-db would drop its rows", name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 }
