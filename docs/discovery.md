@@ -20,6 +20,16 @@ Raw ICMP needs `NETIS_PRIVILEGED_ICMP=1` and `CAP_NET_RAW` (see
 [Installing netis](install.md)); if most probes in a sweep cannot be sent at
 all, the sweep is reported as a scan error and device states are left alone.
 
+When ARP shows a known MAC at a new address, the device has moved there: it
+takes over the address, and any other device's DHCP claim on it is dropped
+(the lease was handed on), so a reused address is not reported as a conflict.
+A device that moves to another subnet (another VLAN or SSID) is missed once in
+the old one; when it is missed there again after being seen elsewhere, its old
+DHCP address is dropped rather than counted against it. A device that is simply
+down is seen nowhere, so it keeps its addresses and goes offline as usual.
+Static addresses are never dropped this way, so a static address answered by a
+different MAC stays a conflict.
+
 ## Hosts that ignore ping
 
 Sleeping phones, Windows with its firewall on and a lot of IoT gear drop ICMP.

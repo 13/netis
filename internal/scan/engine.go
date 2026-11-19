@@ -43,6 +43,7 @@ type Engine struct {
 	nameMiss map[string]time.Time
 
 	conflicts conflictTracker
+	moves     moveTracker
 }
 
 // defaultOfflineAfter is the consecutive-miss threshold used when the
@@ -141,11 +142,15 @@ func (e *Engine) RunSubnet(ctx context.Context, sn store.Subnet) error {
 		}
 		if mac != "" {
 			if iface, ok, _ := e.Store.FindIfaceByMAC(ctx, mac); ok {
-				// known device moved to a new IP
-				e.Store.AssignIP(ctx, iface.ID, sn.ID, r.IP, "dhcp")
-				e.Store.RemoveIfaceIPsInSubnetExcept(ctx, iface.ID, sn.ID, r.IP)
-				e.Events.Emit(ctx, "ip_changed", &iface.DeviceID,
-					fmt.Sprintf("MAC %s now at %s", mac, r.IP))
+				// Known device moved to a new IP. ARP says it answers there, so
+				// it holds the lease: its old DHCP address and any other
+				// iface's DHCP claim on this one are stale.
+				if err := e.claimLease(ctx, iface.ID, sn.ID, r.IP); err != nil {
+					logStoreErr("ClaimDHCPLease", iface.ID, err)
+				} else {
+					e.Events.Emit(ctx, "ip_changed", &iface.DeviceID,
+						fmt.Sprintf("MAC %s now at %s", mac, r.IP))
+				}
 				e.markSeen(ctx, iface.ID, iface.DeviceID, r.RTTms, now, bucket)
 				e.fillHostname(ctx, iface.ID, names[r.IP])
 				seen[iface.ID] = true
@@ -160,8 +165,23 @@ func (e *Engine) RunSubnet(ctx context.Context, sn store.Subnet) error {
 	for _, k := range known {
 		// An alive IP only covers the ifaces there that ARP did not rule out;
 		// one displaced by a different MAC misses this sweep like any other.
-		if seen[k.IfaceID] || unknownIPs[k.IP] || (aliveIPs[k.IP] && !macConflict(k.MAC, arp[k.IP])) {
+		if seen[k.IfaceID] || (aliveIPs[k.IP] && !macConflict(k.MAC, arp[k.IP])) {
+			e.moves.present(k.IfaceID, sn.ID)
 			continue
+		}
+		if unknownIPs[k.IP] {
+			continue
+		}
+		// Missed here twice with a sighting elsewhere in between: the
+		// device moved to another subnet, and its DHCP address here is stale
+		// rather than missed. A device that is down is seen nowhere, so its
+		// misses count as usual (see moveTracker).
+		if e.moves.missed(k.IfaceID, sn.ID) {
+			retired, err := e.Store.RetireDHCPAddressIfMovedElsewhere(ctx, k.IfaceID, sn.ID, k.IP)
+			logStoreErr("RetireDHCPAddressIfMovedElsewhere", k.IfaceID, err)
+			if retired {
+				continue
+			}
 		}
 		went, err := e.Store.MarkMissed(ctx, k.IfaceID, offlineAfter)
 		logStoreErr("MarkMissed", k.IfaceID, err)
@@ -193,6 +213,7 @@ func macConflict(known *string, arpMAC string) bool {
 func (e *Engine) markSeen(ctx context.Context, ifaceID, deviceID int64, rtt float64, now time.Time, bucket string) {
 	wasOffline, err := e.Store.MarkSeen(ctx, ifaceID, rtt, now)
 	logStoreErr("MarkSeen", ifaceID, err)
+	e.moves.sighted(ifaceID)
 	logStoreErr("RecordAvailability", ifaceID,
 		e.Store.RecordAvailability(ctx, ifaceID, true, bucket))
 	if wasOffline {
@@ -247,7 +268,22 @@ func (e *Engine) createUnknown(ctx context.Context, sn store.Subnet, r Result, m
 		msg += " (randomized MAC — may be a phone with Private Wi-Fi Address)"
 	}
 	e.Events.Emit(ctx, "device_new", &devID, msg)
+	// ARP named this MAC at the address, so a DHCP claim another iface still
+	// holds there is a lease that has since been handed on.
+	if mac != "" {
+		logStoreErr("ClaimDHCPLease", ifID, e.Store.ClaimDHCPLease(ctx, ifID, sn.ID, r.IP))
+	}
 	return ifID, true
+}
+
+// claimLease records ifaceID at ip as a DHCP address and retires the DHCP
+// claims it makes stale: the iface's other DHCP addresses in the subnet and
+// other ifaces' DHCP claims on ip. Static rows are left alone.
+func (e *Engine) claimLease(ctx context.Context, ifaceID, subnetID int64, ip string) error {
+	if _, err := e.Store.AssignIP(ctx, ifaceID, subnetID, ip, "dhcp"); err != nil {
+		return err
+	}
+	return e.Store.ClaimDHCPLease(ctx, ifaceID, subnetID, ip)
 }
 
 // resolveParallel bounds concurrent name lookups in a sweep.

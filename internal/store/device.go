@@ -274,6 +274,23 @@ func (s *Store) RemoveIfaceIPsInSubnetExcept(ctx context.Context, ifaceID, subne
 	return err
 }
 
+// RetireDHCPAddressIfMovedElsewhere deletes ifaceID's DHCP address ip in
+// subnetID, for a device the scanner has found moved to another subnet; it
+// reports whether the row went. The row stays when it is static (a person's
+// or a reservation's decision) or when the iface holds no address in another
+// subnet, as a moved device does.
+func (s *Store) RetireDHCPAddressIfMovedElsewhere(ctx context.Context, ifaceID, subnetID int64, ip string) (bool, error) {
+	res, err := s.exec(ctx, `DELETE FROM ip_assignment
+		WHERE iface_id=? AND subnet_id=? AND ip=? AND kind='dhcp'
+		AND EXISTS (SELECT 1 FROM ip_assignment o WHERE o.iface_id=? AND o.subnet_id<>?)`,
+		ifaceID, subnetID, ip, ifaceID, subnetID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // ClaimDHCPLease records that a DHCP server has leased ip to ifaceID, which
 // makes every other DHCP claim involving either side stale: the iface's other
 // DHCP addresses in the subnet (it moved) and other ifaces' DHCP assignments

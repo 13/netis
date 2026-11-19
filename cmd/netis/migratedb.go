@@ -18,6 +18,8 @@ import (
 var copyOrder = []string{
 	"subnet",
 	"device",
+	"device_hint",
+	"device_autofill",
 	"iface",
 	"tag",
 	`"user"`,
