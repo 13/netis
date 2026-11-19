@@ -336,3 +336,42 @@ func TestMigration0004Backfill(t *testing.T) {
 		t.Error("backfill: manual device must become reviewed")
 	}
 }
+
+// TestRetireDHCPAddressIfMovedElsewhere: only a DHCP row goes, and only when
+// the iface holds an address in another subnet to have moved to.
+func TestRetireDHCPAddressIfMovedElsewhere(t *testing.T) {
+	eachDialect(t, func(t *testing.T, s *Store) {
+		ctx := t.Context()
+		a, _ := s.CreateSubnet(ctx, Subnet{CIDR: "10.0.0.0/24", Kind: "lan"})
+		b, _ := s.CreateSubnet(ctx, Subnet{CIDR: "10.0.1.0/24", Kind: "lan"})
+		dev, _ := s.CreateDevice(ctx, Device{Name: "d", Kind: "other", Source: "scan"})
+		mac := "aa:00:00:00:00:01"
+		ifID, _ := s.AddIface(ctx, dev, &mac, nil)
+		retire := func(ip string) bool {
+			t.Helper()
+			ok, err := s.RetireDHCPAddressIfMovedElsewhere(ctx, ifID, a, ip)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ok
+		}
+		for _, row := range []struct{ ip, kind string }{{"10.0.0.9", "dhcp"}, {"10.0.0.10", "static"}} {
+			if _, err := s.AssignIP(ctx, ifID, a, row.ip, row.kind); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if retire("10.0.0.9") {
+			t.Fatal("retired with no address in another subnet")
+		}
+		if _, err := s.AssignIP(ctx, ifID, b, "10.0.1.9", "dhcp"); err != nil {
+			t.Fatal(err)
+		}
+		if retire("10.0.0.10") {
+			t.Fatal("retired a static address")
+		}
+		if !retire("10.0.0.9") {
+			t.Fatal("kept a DHCP address the iface has moved away from")
+		}
+	})
+}

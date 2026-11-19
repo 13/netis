@@ -613,3 +613,145 @@ func TestReusedIPKeepsStaticClaim(t *testing.T) {
 		t.Fatalf("static claim plus another MAC must stay a conflict, got %v", c)
 	}
 }
+
+// moveSubnets records MAC m at 10.0.0.9 in subnet A, then has it answer only
+// at 10.0.1.9 in subnet B, sweeping B and A alternately for rounds rounds
+// with offline_after=2. It returns the store, both subnet IDs and the iface.
+func moveSubnets(t *testing.T, rounds int, static bool) (*store.Store, int64, int64, store.Iface) {
+	t.Helper()
+	e, st, fs, aID := testEngine(t)
+	a, _ := st.GetSubnet(t.Context(), aID)
+	bID, err := st.CreateSubnet(t.Context(), store.Subnet{CIDR: "10.0.1.0/24", Kind: "lan", ScanEnabled: true, ScanIntervalSec: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := st.GetSubnet(t.Context(), bID)
+	if err := st.SetSetting(t.Context(), "offline_after", "2"); err != nil {
+		t.Fatal(err)
+	}
+	const m = "aa:00:00:00:00:01"
+	e.ARP = func() (map[string]string, error) { return map[string]string{"10.0.0.9": m}, nil }
+	fs.results = []Result{{IP: "10.0.0.9", Alive: true}}
+	if err := e.RunSubnet(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	iface, _, _ := st.FindIfaceByMAC(t.Context(), m)
+	if static {
+		if err := st.UpsertIPAssignment(t.Context(), iface.ID, aID, "10.0.0.9", "static"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.ARP = func() (map[string]string, error) { return map[string]string{"10.0.1.9": m}, nil }
+	for range rounds {
+		fs.results = []Result{{IP: "10.0.1.9", Alive: true}}
+		if err := e.RunSubnet(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+		fs.results = []Result{{IP: "10.0.0.9", Alive: false}}
+		if err := e.RunSubnet(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return st, aID, bID, iface
+}
+
+// TestMovedSubnetRetiresOldDHCPAddress: a device that turns up in another
+// subnet has left the old one. Its old DHCP address is retired rather than
+// missed sweep after sweep, so it neither flaps offline nor loses availability.
+func TestMovedSubnetRetiresOldDHCPAddress(t *testing.T) {
+	st, aID, bID, iface := moveSubnets(t, 3, false)
+	if got := holders(t, st, aID, "10.0.0.9"); len(got) != 0 {
+		t.Fatalf("old subnet still holds the moved device: %v", got)
+	}
+	if got := holders(t, st, bID, "10.0.1.9"); len(got) != 1 {
+		t.Fatalf("new subnet holders = %v", got)
+	}
+	if online, _, _ := st.IfaceOnline(t.Context(), iface.ID); !online {
+		t.Fatal("a device answering in its new subnet must stay online")
+	}
+	evs, _ := st.ListEvents(t.Context(), 50)
+	for _, ev := range evs {
+		if ev.Type == "offline" {
+			t.Fatalf("moved device flapped offline: %+v", ev)
+		}
+	}
+}
+
+// TestMovedSubnetKeepsStaticAddress: a static address is a person's decision,
+// so it stays (and is missed) even when the device answers elsewhere.
+func TestMovedSubnetKeepsStaticAddress(t *testing.T) {
+	st, aID, _, _ := moveSubnets(t, 1, true)
+	if got := holders(t, st, aID, "10.0.0.9"); len(got) != 1 {
+		t.Fatalf("static address in the old subnet was removed: %v", got)
+	}
+}
+
+// silentTwoSubnets records MAC m answering at ipA in subnet a and ipB in
+// subnet b, then has it go silent everywhere for rounds rounds (offline_after
+// 2). The device is down, not moved: both rows must stay.
+func silentTwoSubnets(t *testing.T, cidrB, ipA, ipB string) (*store.Store, int64, int64, store.Iface) {
+	t.Helper()
+	e, st, fs, aID := testEngine(t)
+	a, _ := st.GetSubnet(t.Context(), aID)
+	bID, err := st.CreateSubnet(t.Context(), store.Subnet{CIDR: cidrB, Kind: "lan", ScanEnabled: true, ScanIntervalSec: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := st.GetSubnet(t.Context(), bID)
+	if err := st.SetSetting(t.Context(), "offline_after", "2"); err != nil {
+		t.Fatal(err)
+	}
+	const m = "aa:00:00:00:00:01"
+	e.ARP = func() (map[string]string, error) { return map[string]string{ipA: m, ipB: m}, nil }
+	fs.results = []Result{{IP: ipA, Alive: true}}
+	if err := e.RunSubnet(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	fs.results = []Result{{IP: ipB, Alive: true}}
+	if err := e.RunSubnet(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	iface, _, _ := st.FindIfaceByMAC(t.Context(), m)
+	e.ARP = func() (map[string]string, error) { return map[string]string{}, nil }
+	for range 3 {
+		fs.results = []Result{{IP: ipA, Alive: false}}
+		if err := e.RunSubnet(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		fs.results = []Result{{IP: ipB, Alive: false}}
+		if err := e.RunSubnet(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return st, aID, bID, iface
+}
+
+// TestSilentDeviceOnTwoVLANsKeepsBothAddresses: one MAC on two VLANs (a
+// router's subinterfaces) going down is an outage, not a move.
+func TestSilentDeviceOnTwoVLANsKeepsBothAddresses(t *testing.T) {
+	st, aID, bID, iface := silentTwoSubnets(t, "10.0.1.0/24", "10.0.0.9", "10.0.1.9")
+	if got := holders(t, st, aID, "10.0.0.9"); len(got) != 1 {
+		t.Fatalf("address in subnet A lost on an outage: %v", got)
+	}
+	if got := holders(t, st, bID, "10.0.1.9"); len(got) != 1 {
+		t.Fatalf("address in subnet B lost on an outage: %v", got)
+	}
+	if online, _, _ := st.IfaceOnline(t.Context(), iface.ID); online {
+		t.Fatal("a device silent everywhere must go offline")
+	}
+}
+
+// TestSilentDeviceInNestedSubnetsKeepsBothAddresses: the scanner records a
+// host of a nested /28 in both subnets; going down must not cost it either.
+func TestSilentDeviceInNestedSubnetsKeepsBothAddresses(t *testing.T) {
+	st, aID, bID, iface := silentTwoSubnets(t, "10.0.0.0/28", "10.0.0.9", "10.0.0.9")
+	if got := holders(t, st, aID, "10.0.0.9"); len(got) != 1 {
+		t.Fatalf("address in the outer subnet lost on an outage: %v", got)
+	}
+	if got := holders(t, st, bID, "10.0.0.9"); len(got) != 1 {
+		t.Fatalf("address in the inner subnet lost on an outage: %v", got)
+	}
+	if online, _, _ := st.IfaceOnline(t.Context(), iface.ID); online {
+		t.Fatal("a device silent everywhere must go offline")
+	}
+}

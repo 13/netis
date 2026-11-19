@@ -43,6 +43,7 @@ type Engine struct {
 	nameMiss map[string]time.Time
 
 	conflicts conflictTracker
+	moves     moveTracker
 }
 
 // defaultOfflineAfter is the consecutive-miss threshold used when the
@@ -164,8 +165,23 @@ func (e *Engine) RunSubnet(ctx context.Context, sn store.Subnet) error {
 	for _, k := range known {
 		// An alive IP only covers the ifaces there that ARP did not rule out;
 		// one displaced by a different MAC misses this sweep like any other.
-		if seen[k.IfaceID] || unknownIPs[k.IP] || (aliveIPs[k.IP] && !macConflict(k.MAC, arp[k.IP])) {
+		if seen[k.IfaceID] || (aliveIPs[k.IP] && !macConflict(k.MAC, arp[k.IP])) {
+			e.moves.present(k.IfaceID, sn.ID)
 			continue
+		}
+		if unknownIPs[k.IP] {
+			continue
+		}
+		// Missed here twice with a sighting elsewhere in between: the
+		// device moved to another subnet, and its DHCP address here is stale
+		// rather than missed. A device that is down is seen nowhere, so its
+		// misses count as usual (see moveTracker).
+		if e.moves.missed(k.IfaceID, sn.ID) {
+			retired, err := e.Store.RetireDHCPAddressIfMovedElsewhere(ctx, k.IfaceID, sn.ID, k.IP)
+			logStoreErr("RetireDHCPAddressIfMovedElsewhere", k.IfaceID, err)
+			if retired {
+				continue
+			}
 		}
 		went, err := e.Store.MarkMissed(ctx, k.IfaceID, offlineAfter)
 		logStoreErr("MarkMissed", k.IfaceID, err)
@@ -197,6 +213,7 @@ func macConflict(known *string, arpMAC string) bool {
 func (e *Engine) markSeen(ctx context.Context, ifaceID, deviceID int64, rtt float64, now time.Time, bucket string) {
 	wasOffline, err := e.Store.MarkSeen(ctx, ifaceID, rtt, now)
 	logStoreErr("MarkSeen", ifaceID, err)
+	e.moves.sighted(ifaceID)
 	logStoreErr("RecordAvailability", ifaceID,
 		e.Store.RecordAvailability(ctx, ifaceID, true, bucket))
 	if wasOffline {
