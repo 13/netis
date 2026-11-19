@@ -7,9 +7,17 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    #
+    # templ goes on its own: a new templ needs the views regenerated (`make
+    # generate`), which Dependabot cannot do, so its PR always fails CI until
+    # someone pushes the regenerated files to it. Grouped with the rest, it held
+    # every other bump back with it, security fixes included (Oct–Nov 2026).
     groups:
+      templ:
+        patterns: ["github.com/a-h/templ", "github.com/a-h/parse"]
       go-minor-and-patch:
         update-types: [minor, patch]
+        exclude-patterns: ["github.com/a-h/templ", "github.com/a-h/parse"]
 
   # The workflows pin action majors, which is exactly what goes stale quietly —
   # the Node 20 deprecation in this repo's CI annotations was noticed by hand.

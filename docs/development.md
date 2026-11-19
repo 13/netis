@@ -22,7 +22,9 @@ go tool templ generate && CGO_ENABLED=0 go build -o netis ./cmd/netis
 (`make build` does the same; templ is pinned in `go.mod` as a tool, so nothing
 needs installing first.) After editing a `.templ` file, run
 `go tool templ generate` and commit the generated `_templ.go` file with it; CI
-fails on drift.
+fails on drift. The same goes for a templ upgrade: Dependabot opens it as its
+own PR, which fails CI until the regenerated views are pushed to its branch
+(`make generate`, commit, push).
 
 ## Make targets
 
