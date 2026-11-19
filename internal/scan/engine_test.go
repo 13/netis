@@ -513,3 +513,103 @@ func TestSweepFillsEmptyHostnameOnly(t *testing.T) {
 		t.Fatalf("existing hostname overwritten: %v", b.Hostname)
 	}
 }
+
+// reuseIP records a device at 10.0.0.9 with MAC a (dhcp), then sweeps again
+// with ARP saying MAC b answers there. It returns the first device's iface.
+func reuseIP(t *testing.T, e *Engine, st *store.Store, fs *fakeSweeper, sn store.Subnet, a, b string) store.Iface {
+	t.Helper()
+	e.ARP = func() (map[string]string, error) { return map[string]string{"10.0.0.9": a}, nil }
+	fs.results = []Result{{IP: "10.0.0.9", Alive: true}}
+	if err := e.RunSubnet(t.Context(), sn); err != nil {
+		t.Fatal(err)
+	}
+	old, ok, _ := st.FindIfaceByMAC(t.Context(), a)
+	if !ok {
+		t.Fatal("first device not recorded")
+	}
+	e.ARP = func() (map[string]string, error) { return map[string]string{"10.0.0.9": b}, nil }
+	if err := e.RunSubnet(t.Context(), sn); err != nil {
+		t.Fatal(err)
+	}
+	return old
+}
+
+func holders(t *testing.T, st *store.Store, snID int64, ip string) []string {
+	t.Helper()
+	known, err := st.ListSubnetIfaceIPs(t.Context(), snID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, k := range known {
+		if k.IP == ip && k.MAC != nil {
+			out = append(out, *k.MAC)
+		}
+	}
+	return out
+}
+
+// TestReusedIPNewDeviceTakesOverLease: DHCP hands a departed device's address
+// to a newcomer. The newcomer holds it alone; no conflict is left behind.
+func TestReusedIPNewDeviceTakesOverLease(t *testing.T) {
+	e, st, fs, snID := testEngine(t)
+	sn, _ := st.GetSubnet(t.Context(), snID)
+	reuseIP(t, e, st, fs, sn, "aa:00:00:00:00:01", "aa:00:00:00:00:02")
+
+	if got := holders(t, st, snID, "10.0.0.9"); len(got) != 1 || got[0] != "aa:00:00:00:00:02" {
+		t.Fatalf("10.0.0.9 held by %v, want only the newcomer", got)
+	}
+	if c, _ := st.ConflictingIPs(t.Context(), snID); len(c) != 0 {
+		t.Fatalf("reused DHCP address reported as a conflict: %v", c)
+	}
+}
+
+// TestReusedIPKnownDeviceTakesOverLease: the address goes to a device netis
+// already knows from elsewhere in the subnet.
+func TestReusedIPKnownDeviceTakesOverLease(t *testing.T) {
+	e, st, fs, snID := testEngine(t)
+	sn, _ := st.GetSubnet(t.Context(), snID)
+	e.ARP = func() (map[string]string, error) {
+		return map[string]string{"10.0.0.9": "aa:00:00:00:00:01", "10.0.0.20": "aa:00:00:00:00:02"}, nil
+	}
+	fs.results = []Result{{IP: "10.0.0.9", Alive: true}, {IP: "10.0.0.20", Alive: true}}
+	if err := e.RunSubnet(t.Context(), sn); err != nil {
+		t.Fatal(err)
+	}
+	// The first device leaves; the second renews onto its address.
+	e.ARP = func() (map[string]string, error) { return map[string]string{"10.0.0.9": "aa:00:00:00:00:02"}, nil }
+	fs.results = []Result{{IP: "10.0.0.9", Alive: true}}
+	if err := e.RunSubnet(t.Context(), sn); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := holders(t, st, snID, "10.0.0.9"); len(got) != 1 || got[0] != "aa:00:00:00:00:02" {
+		t.Fatalf("10.0.0.9 held by %v, want only the device that moved there", got)
+	}
+	if c, _ := st.ConflictingIPs(t.Context(), snID); len(c) != 0 {
+		t.Fatalf("reused DHCP address reported as a conflict: %v", c)
+	}
+}
+
+// TestReusedIPKeepsStaticClaim: a static assignment is a person's (or a
+// reservation's) decision, so another MAC answering there is a real conflict.
+func TestReusedIPKeepsStaticClaim(t *testing.T) {
+	e, st, fs, snID := testEngine(t)
+	sn, _ := st.GetSubnet(t.Context(), snID)
+	e.ARP = func() (map[string]string, error) { return map[string]string{"10.0.0.9": "aa:00:00:00:00:01"}, nil }
+	fs.results = []Result{{IP: "10.0.0.9", Alive: true}}
+	if err := e.RunSubnet(t.Context(), sn); err != nil {
+		t.Fatal(err)
+	}
+	old, _, _ := st.FindIfaceByMAC(t.Context(), "aa:00:00:00:00:01")
+	if err := st.UpsertIPAssignment(t.Context(), old.ID, snID, "10.0.0.9", "static"); err != nil {
+		t.Fatal(err)
+	}
+	e.ARP = func() (map[string]string, error) { return map[string]string{"10.0.0.9": "aa:00:00:00:00:02"}, nil }
+	if err := e.RunSubnet(t.Context(), sn); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := st.ConflictingIPs(t.Context(), snID); len(c["10.0.0.9"]) != 2 {
+		t.Fatalf("static claim plus another MAC must stay a conflict, got %v", c)
+	}
+}

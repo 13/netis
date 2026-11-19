@@ -141,11 +141,15 @@ func (e *Engine) RunSubnet(ctx context.Context, sn store.Subnet) error {
 		}
 		if mac != "" {
 			if iface, ok, _ := e.Store.FindIfaceByMAC(ctx, mac); ok {
-				// known device moved to a new IP
-				e.Store.AssignIP(ctx, iface.ID, sn.ID, r.IP, "dhcp")
-				e.Store.RemoveIfaceIPsInSubnetExcept(ctx, iface.ID, sn.ID, r.IP)
-				e.Events.Emit(ctx, "ip_changed", &iface.DeviceID,
-					fmt.Sprintf("MAC %s now at %s", mac, r.IP))
+				// Known device moved to a new IP. ARP says it answers there, so
+				// it holds the lease: its old DHCP address and any other
+				// iface's DHCP claim on this one are stale.
+				if err := e.claimLease(ctx, iface.ID, sn.ID, r.IP); err != nil {
+					logStoreErr("ClaimDHCPLease", iface.ID, err)
+				} else {
+					e.Events.Emit(ctx, "ip_changed", &iface.DeviceID,
+						fmt.Sprintf("MAC %s now at %s", mac, r.IP))
+				}
 				e.markSeen(ctx, iface.ID, iface.DeviceID, r.RTTms, now, bucket)
 				e.fillHostname(ctx, iface.ID, names[r.IP])
 				seen[iface.ID] = true
@@ -247,7 +251,22 @@ func (e *Engine) createUnknown(ctx context.Context, sn store.Subnet, r Result, m
 		msg += " (randomized MAC — may be a phone with Private Wi-Fi Address)"
 	}
 	e.Events.Emit(ctx, "device_new", &devID, msg)
+	// ARP named this MAC at the address, so a DHCP claim another iface still
+	// holds there is a lease that has since been handed on.
+	if mac != "" {
+		logStoreErr("ClaimDHCPLease", ifID, e.Store.ClaimDHCPLease(ctx, ifID, sn.ID, r.IP))
+	}
 	return ifID, true
+}
+
+// claimLease records ifaceID at ip as a DHCP address and retires the DHCP
+// claims it makes stale: the iface's other DHCP addresses in the subnet and
+// other ifaces' DHCP claims on ip. Static rows are left alone.
+func (e *Engine) claimLease(ctx context.Context, ifaceID, subnetID int64, ip string) error {
+	if _, err := e.Store.AssignIP(ctx, ifaceID, subnetID, ip, "dhcp"); err != nil {
+		return err
+	}
+	return e.Store.ClaimDHCPLease(ctx, ifaceID, subnetID, ip)
 }
 
 // resolveParallel bounds concurrent name lookups in a sweep.
